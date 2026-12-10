@@ -90,10 +90,13 @@ V = V_c+A_p*x;
 A_wall = 2*A_p+pi*B*(x+V_c/A_p);
 
 %% Trapped Mass and Fuel Energy
+f_res = 0.15;       % Residual gas mass fraction (Heywood, 1988, p. 102)
 m = P_int*V_BDC/(R*T_int);
+m_res = f_res*m;
+m_fresh = m-m_res;
 
 AF = AF_st/phi;
-m_f = m/(AF+1);
+m_f = m_fresh/(AF+1);
 Q_fuel = m_f*LHV;
 
 %% Wiebe Combustion Model
@@ -171,6 +174,9 @@ energy_residual = Q_comb(end)-Q_comb(1) ...
 %% Display Results
 fprintf('Displacement: %.2f cc\n',V_d*1e6);
 fprintf('Trapped Mass: %.4f g\n',m*1000);
+fprintf('Residual Gas Fraction: %.1f %%\n',100*f_res);
+fprintf('Fresh Charge Mass: %.4f g\n',m_fresh*1000);
+fprintf('Residual Gas Mass: %.4f g\n',m_res*1000);
 fprintf('Fuel Mass: %.2f mg\n',m_f*1e6);
 fprintf('Fuel Energy: %.2f J\n',Q_fuel);
 
@@ -371,6 +377,9 @@ if parametric_on && combustion_on
     xlabel('CA50 [deg ATDC]');
     ylabel('Burn Duration [deg]');
     title('Gross Indicated Efficiency [%]');
+    clim([min(GIE(:),[],'omitnan'), max(GIE(:),[],'omitnan')]);
+    xlim([min(CA50_range), max(CA50_range)]);
+    ylim([min(BD_range), max(BD_range)]);
     colorbar;
 
     subplot(2,2,2);
@@ -382,6 +391,9 @@ if parametric_on && combustion_on
     xlabel('CA50 [deg ATDC]');
     ylabel('Burn Duration [deg]');
     title('Peak Cylinder Pressure [bar]');
+    clim([min(P_max(:),[],'omitnan'), max(P_max(:),[],'omitnan')]);
+    xlim([min(CA50_range), max(CA50_range)]);
+    ylim([min(BD_range), max(BD_range)]);
     colorbar;
 
     subplot(2,2,3);
@@ -393,6 +405,9 @@ if parametric_on && combustion_on
     xlabel('CA50 [deg ATDC]');
     ylabel('Burn Duration [deg]');
     title('Brake Thermal Efficiency [%]');
+    clim([min(BTE(:),[],'omitnan'), max(BTE(:),[],'omitnan')]);
+    xlim([min(CA50_range), max(CA50_range)]);
+    ylim([min(BD_range), max(BD_range)]);
     colorbar;
 
     subplot(2,2,4);
@@ -402,6 +417,9 @@ if parametric_on && combustion_on
     xlabel('CA50 [deg ATDC]');
     ylabel('Burn Duration [deg]');
     title('Pressure-Constrained GIE [%]');
+    clim([min(GIE_feasible(:),[],'omitnan'), max(GIE_feasible(:),[],'omitnan')]);
+    xlim([min(CA50_range), max(CA50_range)]);
+    ylim([min(BD_range), max(BD_range)]);
     colorbar;
 
     sgtitle('Combustion Phasing and Burn Duration Optimization');
