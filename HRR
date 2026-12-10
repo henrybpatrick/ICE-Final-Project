@@ -1,1 +1,453 @@
+clear;
+clc;
+close all;
 
+%% Engine Inputs
+B = 0.086;          % Bore [m]
+S = 0.086;          % Stroke [m]
+L = 0.143;          % Connecting rod length [m]
+CR = 10;            % Compression ratio [-]
+RPM = 2000;         % Engine speed [rpm]
+
+P_int = 100e3;      % Intake pressure [Pa]
+P_exh = 120e3;      % Exhaust pressure [Pa]
+T_int = 300;        % Intake temperature [K]
+gamma = 1.35;       % Reference specific heat ratio [-]
+R = 287;            % Gas constant [J/kg-K]
+
+dCA = 0.1;          % Crank angle step [deg]
+CA = -180:dCA:180;
+
+%% Combustion Inputs
+combustion_on = true;
+LHV = 44.4e6;       % Lower heating value [J/kg]
+AF_st = 15.13;      % Stoichiometric air-fuel ratio [-]
+phi = 1.0;          % Equivalence ratio [-]
+CA50 = 8;           % Combustion phasing [deg ATDC]
+BD = 25;            % Burn duration CA10-CA90 [deg]
+a_w = 5;            % Wiebe coefficient [-]
+m_w = 2;            % Wiebe shape factor [-]
+
+%% Heat Transfer Inputs
+heat_transfer_on = true;
+T_wall = 450;       % Wall temperature [K]
+U_p = 2*S*RPM/60;   % Mean piston speed [m/s]
+dt = dCA/(6*RPM);   % Time step [s]
+
+%% Pumping and Friction Inputs
+pumping_on = true;
+friction_on = true;
+
+FMEP = 1000*(57+0.015*RPM+5.5e-6*RPM^2); % [Pa]
+
+%% Parametric Study Inputs
+parametric_on = true;
+CA50_range = -5:1:25;
+BD_range = 10:2:50;
+P_limit = 80;       % Maximum cylinder pressure [bar]
+
+%% Temperature-Dependent Specific Heats
+variable_cp_on = true;
+T_tab = 300:3500;
+
+% NASA polynomial coefficients for dry air
+a_low = [3.3922839, 4.6911334e-4, -1.0233797e-6, ...
+         2.3673097e-9, -1.2258032e-12];
+
+a_high = [2.9971121, 1.4720703e-3, -6.0258428e-7, ...
+          1.2274571e-10, -9.8186875e-15];
+
+cp_tab = zeros(size(T_tab));
+low = T_tab < 1000;
+
+cp_tab(low) = R*polyval(fliplr(a_low),T_tab(low));
+cp_tab(~low) = R*polyval(fliplr(a_high),T_tab(~low));
+
+cv_tab = cp_tab-R;
+
+if ~variable_cp_on
+    cv_tab(:) = R/(gamma-1);
+    cp_tab = cv_tab+R;
+end
+
+u_tab = cumtrapz(T_tab,cv_tab);
+
+u = griddedInterpolant(T_tab,u_tab,'linear','linear');
+u_inv = griddedInterpolant(u_tab,T_tab,'linear','linear');
+
+%% Engine Geometry
+r = S/2;
+A_p = pi*B^2/4;
+
+V_d = A_p*S;
+V_c = V_d/(CR-1);
+V_BDC = V_d+V_c;
+
+x = r*(1-cosd(CA))+L ...
+    - sqrt(L^2-r^2*sind(CA).^2);
+
+V = V_c+A_p*x;
+A_wall = 2*A_p+pi*B*(x+V_c/A_p);
+
+%% Trapped Mass and Fuel Energy
+m = P_int*V_BDC/(R*T_int);
+
+AF = AF_st/phi;
+m_f = m/(AF+1);
+Q_fuel = m_f*LHV;
+
+%% Wiebe Combustion Model
+C10 = (-log(1-0.10)/a_w)^(1/(m_w+1));
+C50 = (-log(1-0.50)/a_w)^(1/(m_w+1));
+C90 = (-log(1-0.90)/a_w)^(1/(m_w+1));
+
+BD_total = BD/(C90-C10);
+CA_SOC = CA50-BD_total*C50;
+
+z = max(0,(CA-CA_SOC)/BD_total);
+x_b = 1-exp(-a_w*z.^(m_w+1));
+
+Q_comb = combustion_on*Q_fuel*x_b;
+HRR = gradient(Q_comb,dCA);
+
+%% Analytical Reference (No Combustion)
+P_ideal = P_int*(V_BDC./V).^gamma;
+T_ideal = T_int*(V_BDC./V).^(gamma-1);
+
+%% Hohenberg Heat Transfer Correlation
+h_fun = @(V,P,T) 130*V.^(-0.06).*(P/1e5).^0.8 ...
+    .*T.^(-0.4)*(U_p+1.4)^0.8;
+
+%% Numerical Thermodynamic Model
+[P,T,Q_wall] = solve_cycle(V,A_wall,m,R,P_int,T_int, ...
+    dt,h_fun,heat_transfer_on,Q_comb,u,u_inv,T_wall);
+
+h = h_fun(V,P,T);
+
+if any(T < min(T_tab)-1e-6 | T > max(T_tab))
+    warning('Temperature outside specific heat table range.');
+end
+
+%% Work Calculations
+W_gross = trapz(V,P);
+
+W_pump = pumping_on*(P_int-P_exh)*V_d;
+W_friction = friction_on*FMEP*V_d;
+
+W_net = W_gross+W_pump;
+W_brake = W_net-W_friction;
+
+%% Mean Effective Pressures
+IMEP_gross = W_gross/V_d;
+PMEP = W_pump/V_d;
+IMEP_net = W_net/V_d;
+BMEP = W_brake/V_d;
+
+%% Efficiency and Power
+if combustion_on
+    eta_gross = W_gross/Q_fuel;
+    eta_net = W_net/Q_fuel;
+    eta_brake = W_brake/Q_fuel;
+    eta_mech = W_brake/W_net;
+else
+    eta_gross = NaN;
+    eta_net = NaN;
+    eta_brake = NaN;
+    eta_mech = NaN;
+end
+
+Power_brake = W_brake*RPM/120;
+Torque_brake = W_brake/(4*pi);
+
+[P_peak,idx_peak] = max(P);
+CA_peak = CA(idx_peak);
+
+%% Energy Balance Verification
+dU = m*(u(T(end))-u(T(1)));
+
+energy_residual = Q_comb(end)-Q_comb(1) ...
+    -Q_wall(end)-W_gross-dU;
+
+%% Display Results
+fprintf('Displacement: %.2f cc\n',V_d*1e6);
+fprintf('Trapped Mass: %.4f g\n',m*1000);
+fprintf('Fuel Mass: %.2f mg\n',m_f*1e6);
+fprintf('Fuel Energy: %.2f J\n',Q_fuel);
+
+fprintf('\n--- Cylinder Conditions ---\n');
+fprintf('Peak Pressure: %.2f bar\n',P_peak/1e5);
+fprintf('Peak Pressure Location: %.2f deg ATDC\n',CA_peak);
+fprintf('Peak Temperature: %.2f K\n',max(T));
+fprintf('Wall Heat Loss: %.2f J\n',Q_wall(end));
+
+fprintf('\n--- Work ---\n');
+fprintf('Gross Work: %.2f J\n',W_gross);
+fprintf('Pumping Work: %.2f J\n',W_pump);
+fprintf('Friction Loss: %.2f J\n',W_friction);
+fprintf('Net Indicated Work: %.2f J\n',W_net);
+fprintf('Brake Work: %.2f J\n',W_brake);
+
+fprintf('\n--- Mean Effective Pressure ---\n');
+fprintf('Gross IMEP: %.2f bar\n',IMEP_gross/1e5);
+fprintf('PMEP: %.2f bar\n',PMEP/1e5);
+fprintf('FMEP: %.2f bar\n',W_friction/V_d/1e5);
+fprintf('Net IMEP: %.2f bar\n',IMEP_net/1e5);
+fprintf('BMEP: %.2f bar\n',BMEP/1e5);
+
+fprintf('\n--- Engine Performance ---\n');
+fprintf('Gross Indicated Efficiency: %.2f %%\n',eta_gross*100);
+fprintf('Net Indicated Efficiency: %.2f %%\n',eta_net*100);
+fprintf('Brake Thermal Efficiency: %.2f %%\n',eta_brake*100);
+fprintf('Mechanical Efficiency: %.2f %%\n',eta_mech*100);
+fprintf('Brake Power: %.2f kW\n',Power_brake/1000);
+fprintf('Brake Torque: %.2f Nm\n',Torque_brake);
+fprintf('Energy Balance Residual: %.3e J\n',energy_residual);
+
+%% Plot Labels
+if combustion_on
+    model_label = 'With Combustion';
+else
+    model_label = 'No Combustion (Numerical)';
+end
+
+ref_label = 'No Combustion (Adiabatic, Constant Gamma)';
+
+%% Engine Thermodynamic Plots
+figure;
+
+subplot(2,2,1);
+plot(CA,V*1e6,'LineWidth',1.5);
+xlabel('Crank Angle [deg]');
+ylabel('Volume [cc]');
+grid on;
+
+subplot(2,2,2);
+plot(CA,P/1e5,CA,P_ideal/1e5,'--','LineWidth',1.5);
+xlabel('Crank Angle [deg]');
+ylabel('Pressure [bar]');
+legend(model_label,ref_label);
+grid on;
+
+subplot(2,2,3);
+plot(CA,T,CA,T_ideal,'--','LineWidth',1.5);
+xlabel('Crank Angle [deg]');
+ylabel('Temperature [K]');
+legend(model_label,ref_label);
+grid on;
+
+subplot(2,2,4);
+plot(V*1e6,P/1e5,V*1e6,P_ideal/1e5,'--','LineWidth',1.5);
+xlabel('Volume [cc]');
+ylabel('Pressure [bar]');
+legend(model_label,ref_label);
+grid on;
+
+%% Combustion Plots
+if combustion_on
+    figure;
+
+    subplot(2,1,1);
+    plot(CA,x_b,'LineWidth',1.5);
+    xline(CA50,'--','CA50');
+    xlabel('Crank Angle [deg]');
+    ylabel('Mass Fraction Burned [-]');
+    xlim([-60 100]);
+    grid on;
+
+    subplot(2,1,2);
+    plot(CA,HRR,'LineWidth',1.5);
+    xlabel('Crank Angle [deg]');
+    ylabel('Heat Release Rate [J/deg]');
+    xlim([-60 100]);
+    grid on;
+end
+
+%% Heat Transfer Plots
+figure;
+
+subplot(2,1,1);
+plot(CA,h,'LineWidth',1.5);
+xlabel('Crank Angle [deg]');
+ylabel('Heat Transfer Coefficient [W/m^2-K]');
+grid on;
+
+subplot(2,1,2);
+plot(CA,Q_wall,'LineWidth',1.5);
+xlabel('Crank Angle [deg]');
+ylabel('Cumulative Wall Heat Loss [J]');
+grid on;
+
+%% Specific Heat Plot
+figure;
+plot(T_tab,cp_tab,T_tab,cv_tab,'LineWidth',1.5);
+xlabel('Temperature [K]');
+ylabel('Specific Heat [J/kg-K]');
+legend('cp','cv');
+grid on;
+
+%% Parametric Study
+if parametric_on && combustion_on
+
+    [CA50_grid,BD_grid] = meshgrid(CA50_range,BD_range);
+
+    % Combustion for all operating conditions
+    BD_sweep = BD_grid(:)/(C90-C10);
+    SOC_sweep = CA50_grid(:)-BD_sweep*C50;
+
+    z_sweep = max(0,(CA-SOC_sweep)./BD_sweep);
+    Q_sweep = Q_fuel*(1-exp(-a_w*z_sweep.^(m_w+1)));
+
+    % Solve all operating conditions
+    [P_sweep,T_sweep,~] = solve_cycle(V,A_wall,m,R, ...
+        P_int,T_int,dt,h_fun,heat_transfer_on, ...
+        Q_sweep,u,u_inv,T_wall);
+
+    % Calculate performance
+    W_sweep = trapz(V,P_sweep,2);
+
+    GIE = reshape(100*W_sweep/Q_fuel,size(CA50_grid));
+
+    BTE = reshape(100*(W_sweep+W_pump-W_friction) ...
+        /Q_fuel,size(CA50_grid));
+
+    P_max = reshape(max(P_sweep,[],2)/1e5,size(CA50_grid));
+
+    % Exclude temperatures outside property table
+    valid = reshape(all(T_sweep >= min(T_tab)-1e-6 & ...
+        T_sweep <= max(T_tab),2),size(CA50_grid));
+
+    GIE(~valid) = NaN;
+    BTE(~valid) = NaN;
+    P_max(~valid) = NaN;
+
+    %% Pressure-Constrained Optimization
+    feasible = P_max <= P_limit & valid;
+
+    GIE_feasible = GIE;
+    GIE_feasible(~feasible) = NaN;
+
+    if ~any(feasible(:))
+        error('No operating conditions satisfy pressure limit.');
+    end
+
+    [GIE_opt,idx] = max(GIE_feasible(:),[],'omitnan');
+
+    CA50_opt = CA50_grid(idx);
+    BD_opt = BD_grid(idx);
+    P_opt = P_max(idx);
+    BTE_opt = BTE(idx);
+
+    % Unconstrained optimum
+    [GIE_uncon,idx_uncon] = max(GIE(:),[],'omitnan');
+
+    fprintf('\n--- Parametric Study ---\n');
+    fprintf('Total Operating Conditions: %d\n',numel(GIE));
+    fprintf('Feasible Conditions: %d\n',nnz(feasible));
+    fprintf('Invalid Temperature Conditions: %d\n',nnz(~valid));
+    fprintf('Pressure Limit: %.2f bar\n',P_limit);
+
+    fprintf('\n--- Unconstrained Optimum ---\n');
+    fprintf('CA50: %.2f deg ATDC\n',CA50_grid(idx_uncon));
+    fprintf('Burn Duration: %.2f deg\n',BD_grid(idx_uncon));
+    fprintf('Peak Pressure: %.2f bar\n',P_max(idx_uncon));
+    fprintf('Gross Indicated Efficiency: %.2f %%\n',GIE_uncon);
+
+    fprintf('\n--- Pressure-Constrained Optimum ---\n');
+    fprintf('CA50: %.2f deg ATDC\n',CA50_opt);
+    fprintf('Burn Duration: %.2f deg\n',BD_opt);
+    fprintf('Peak Pressure: %.2f bar\n',P_opt);
+    fprintf('Gross Indicated Efficiency: %.2f %%\n',GIE_opt);
+    fprintf('Brake Thermal Efficiency: %.2f %%\n',BTE_opt);
+
+    %% Parametric Study Plots
+    figure;
+
+    subplot(2,2,1);
+    contourf(CA50_grid,BD_grid,GIE,20,'LineColor','none');
+    hold on;
+    contour(CA50_grid,BD_grid,P_max,[P_limit P_limit], ...
+        'k','LineWidth',2);
+    plot(CA50_opt,BD_opt,'rp','MarkerSize',12,'MarkerFaceColor','r');
+    xlabel('CA50 [deg ATDC]');
+    ylabel('Burn Duration [deg]');
+    title('Gross Indicated Efficiency [%]');
+    colorbar;
+
+    subplot(2,2,2);
+    contourf(CA50_grid,BD_grid,P_max,20,'LineColor','none');
+    hold on;
+    contour(CA50_grid,BD_grid,P_max,[P_limit P_limit], ...
+        'k','LineWidth',2);
+    plot(CA50_opt,BD_opt,'rp','MarkerSize',12,'MarkerFaceColor','r');
+    xlabel('CA50 [deg ATDC]');
+    ylabel('Burn Duration [deg]');
+    title('Peak Cylinder Pressure [bar]');
+    colorbar;
+
+    subplot(2,2,3);
+    contourf(CA50_grid,BD_grid,BTE,20,'LineColor','none');
+    hold on;
+    contour(CA50_grid,BD_grid,P_max,[P_limit P_limit], ...
+        'k','LineWidth',2);
+    plot(CA50_opt,BD_opt,'rp','MarkerSize',12,'MarkerFaceColor','r');
+    xlabel('CA50 [deg ATDC]');
+    ylabel('Burn Duration [deg]');
+    title('Brake Thermal Efficiency [%]');
+    colorbar;
+
+    subplot(2,2,4);
+    contourf(CA50_grid,BD_grid,GIE_feasible,20,'LineColor','none');
+    hold on;
+    plot(CA50_opt,BD_opt,'rp','MarkerSize',12,'MarkerFaceColor','r');
+    xlabel('CA50 [deg ATDC]');
+    ylabel('Burn Duration [deg]');
+    title('Pressure-Constrained GIE [%]');
+    colorbar;
+
+    sgtitle('Combustion Phasing and Burn Duration Optimization');
+
+end
+
+%% Engine Cycle Solver
+function [P,T,Q_wall] = solve_cycle(V,A_wall,m,R,P_int,T_int, ...
+    dt,h_fun,heat_transfer_on,Q_comb,u,u_inv,T_wall)
+
+    P = zeros(size(Q_comb));
+    T = zeros(size(Q_comb));
+    Q_wall = zeros(size(Q_comb));
+
+    P(:,1) = P_int;
+    T(:,1) = T_int;
+
+    for i = 1:length(V)-1
+
+        dV = V(i+1)-V(i);
+        dQ_comb = Q_comb(:,i+1)-Q_comb(:,i);
+
+        % Cylinder-wall heat transfer
+        h = h_fun(V(i),P(:,i),T(:,i));
+
+        dQ_wall = heat_transfer_on*h*A_wall(i) ...
+            .*(T(:,i)-T_wall)*dt;
+
+        Q_wall(:,i+1) = Q_wall(:,i)+dQ_wall;
+
+        % First-law energy balance
+        u_old = u(T(:,i));
+        T_new = T(:,i);
+
+        for j = 1:5
+
+            P_new = m*R*T_new/V(i+1);
+            dW = (P(:,i)+P_new)*dV/2;
+
+            T_new = u_inv(u_old+ ...
+                (dQ_comb-dQ_wall-dW)/m);
+
+        end
+
+        T(:,i+1) = T_new;
+        P(:,i+1) = m*R*T_new/V(i+1);
+
+    end
+end
